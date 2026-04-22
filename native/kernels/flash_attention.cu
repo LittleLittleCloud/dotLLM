@@ -17,6 +17,8 @@
 
 #include <cuda_fp16.h>
 #include <float.h>
+#include <mma.h>
+using namespace nvcuda;
 
 // ─── Decode kernel: seqQ == 1 ──────────────────────────────────────────────
 // One block per query head. K/V tiles loaded into shared memory.
@@ -220,16 +222,17 @@ extern "C" __global__ void __launch_bounds__(DECODE_BLOCK) flash_attention_decod
 }
 
 
-// ─── Prefill kernel: seqQ > 1 ─────────────────────────────────────────────
+// ─── Prefill kernel: seqQ > 1, Tensor Core accelerated ────────────────────
 // Multiple query rows per block. Tiles both Q and KV dimensions.
 // One 2D block per (Q-tile, head) pair.
 //
-// Each block processes TILE_Q query rows against the full KV sequence (tiled).
-// K and V tiles are loaded into shared memory and reused across all Q rows.
+// Q·K^T and score·V computed via wmma m16n16k16 (FP16 → FP32 accumulation).
+// Online softmax stays on CUDA core (reductions, not GEMM).
+// K tile area is aliased for score_f16 and delta_O at different phases.
 
-#define PREFILL_TILE_Q   16   // Query rows per block (was 4; 16 = 4x better K/V reuse)
+#define PREFILL_TILE_Q   16   // = WMMA_M, one M-tile exactly
 #define PREFILL_TILE_KV  64   // KV positions per tile
-#define PREFILL_BLOCK    256  // Threads per block (was 128; more warps for latency hiding)
+#define PREFILL_BLOCK    256  // 8 warps
 
 extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_prefill_f16(
     const half* __restrict__ q,
@@ -244,7 +247,6 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     const int position_offset,
     const int sliding_window)
 {
-    // Block assignment: blockIdx.x = Q-tile index, blockIdx.y = head index
     const int q_tile_idx = blockIdx.x;
     const int hq = blockIdx.y;
     if (hq >= num_heads) return;
@@ -252,7 +254,7 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     const int q_start = q_tile_idx * PREFILL_TILE_Q;
     if (q_start >= seq_q) return;
     const int q_end = min(q_start + PREFILL_TILE_Q, seq_q);
-    const int num_q = q_end - q_start;  // 1..PREFILL_TILE_Q
+    const int num_q = q_end - q_start;
 
     const int group_size = num_heads / num_kv_heads;
     const int hkv = hq / group_size;
@@ -261,45 +263,45 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     const int q_stride = num_heads * head_dim;
     const int kv_stride = num_kv_heads * head_dim;
     const int tid = threadIdx.x;
+    const int lane = tid % warpSize;
+    const int warp_id = tid / warpSize;
+    const int num_warps = PREFILL_BLOCK / warpSize;  // 8
 
-    // Shared memory layout:
-    //   q_tile[PREFILL_TILE_Q][head_dim]      — Q vectors (FP16, saves SMEM vs FP32)
-    //   k_tile[PREFILL_TILE_KV][head_dim]     — K tile (FP16)
-    //   v_tile[PREFILL_TILE_KV][head_dim]     — V tile (FP16)
-    //   score_tile[PREFILL_TILE_Q][PREFILL_TILE_KV] — scores (FP32)
-    //   out_accum[PREFILL_TILE_Q][head_dim]   — output accumulator (FP32)
-    //   running_max_s[PREFILL_TILE_Q]         — per-query running max
-    //   running_sum_s[PREFILL_TILE_Q]         — per-query running sum
-    //   warp_scratch[32]                      — reduction workspace
-    //
-    // SMEM budget (head_dim=128): 4096 + 16384 + 16384 + 4096 + 8192 + 64 + 64 + 128
-    //   = 49,408 bytes (~48.3 KB). Two blocks per SM = 96.5 KB < 100 KB → 25% occupancy.
+    // ── Shared memory layout (same budget as CUDA-core version: ~49.4 KB) ──
+    //   q_tile[16][head_dim]    FP16   4 KB
+    //   k_tile[64][head_dim]    FP16  16 KB  (aliased: score_f16, delta_O)
+    //   v_tile[64][head_dim]    FP16  16 KB
+    //   score_f32[16][64]       FP32   4 KB
+    //   out_accum[16][head_dim] FP32   8 KB
+    //   running_max/sum + scratch      ~256 B
     extern __shared__ char smem_raw[];
     half*  q_tile    = (half*)smem_raw;
     half*  k_tile    = q_tile + PREFILL_TILE_Q * head_dim;
     half*  v_tile    = k_tile + PREFILL_TILE_KV * head_dim;
-    float* score_buf = (float*)(v_tile + PREFILL_TILE_KV * head_dim);
-    float* out_accum = score_buf + PREFILL_TILE_Q * PREFILL_TILE_KV;
+    float* score_f32 = (float*)(v_tile + PREFILL_TILE_KV * head_dim);
+    float* out_accum = score_f32 + PREFILL_TILE_Q * PREFILL_TILE_KV;
     float* running_max_s = out_accum + PREFILL_TILE_Q * head_dim;
     float* running_sum_s = running_max_s + PREFILL_TILE_Q;
     float* warp_scratch  = running_sum_s + PREFILL_TILE_Q;
 
-    const int lane = tid % warpSize;
-    const int warp_id = tid / warpSize;
-    const int num_warps = PREFILL_BLOCK / warpSize;
+    // Aliased pointers (k_tile area reused at different phases)
+    half*  score_f16 = k_tile;           // after K consumed
+    float* delta_O   = (float*)k_tile;   // after score_f16 consumed
 
-    // ── Load Q tile into shared memory (FP16 — saves SMEM, convert to FP32 in dot product) ──
+    // ── Load Q tile (FP16) ──
     for (int qi = 0; qi < num_q; qi++)
     {
         const half* q_vec = q + (size_t)(q_start + qi) * q_stride + hq * head_dim;
         for (int d = tid; d < head_dim; d += PREFILL_BLOCK)
             q_tile[qi * head_dim + d] = q_vec[d];
     }
+    // Zero-pad Q for partial tiles (wmma reads full 16 rows)
+    for (int i = num_q * head_dim + tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
+        q_tile[i] = __float2half(0.0f);
 
     // Zero accumulators
-    for (int qi = 0; qi < num_q; qi++)
-        for (int d = tid; d < head_dim; d += PREFILL_BLOCK)
-            out_accum[qi * head_dim + d] = 0.0f;
+    for (int i = tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
+        out_accum[i] = 0.0f;
 
     if (tid < PREFILL_TILE_Q)
     {
@@ -314,74 +316,102 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
         const int t_end = min(t_start + PREFILL_TILE_KV, seq_kv);
         const int tile_kv_len = t_end - t_start;
 
-        // ── Load K tile into shared memory ──
-        const int total_k = tile_kv_len * head_dim;
+        // Load K tile
         const half* k_base = k + (size_t)t_start * kv_stride + hkv * head_dim;
-        for (int i = tid; i < total_k; i += PREFILL_BLOCK)
+        for (int i = tid; i < tile_kv_len * head_dim; i += PREFILL_BLOCK)
         {
             int t = i / head_dim;
             int d = i % head_dim;
             k_tile[t * head_dim + d] = k_base[(size_t)t * kv_stride + d];
         }
+        // Zero-pad K (wmma reads full 64 rows)
+        for (int i = tile_kv_len * head_dim + tid; i < PREFILL_TILE_KV * head_dim; i += PREFILL_BLOCK)
+            k_tile[i] = __float2half(0.0f);
 
-        // ── Load V tile into shared memory ──
-        const int total_v = tile_kv_len * head_dim;
+        // Load V tile
         const half* v_base = v + (size_t)t_start * kv_stride + hkv * head_dim;
-        for (int i = tid; i < total_v; i += PREFILL_BLOCK)
+        for (int i = tid; i < tile_kv_len * head_dim; i += PREFILL_BLOCK)
         {
             int t = i / head_dim;
             int d = i % head_dim;
             v_tile[t * head_dim + d] = v_base[(size_t)t * kv_stride + d];
         }
+        // Zero-pad V
+        for (int i = tile_kv_len * head_dim + tid; i < PREFILL_TILE_KV * head_dim; i += PREFILL_BLOCK)
+            v_tile[i] = __float2half(0.0f);
         __syncthreads();
 
-        // ── Compute Q·K scores for all (qi, kv) pairs ──
-        for (int qi = 0; qi < num_q; qi++)
+        // ═══════════════════════════════════════════════════════════════
+        // Phase 1: S = Q · K^T via Tensor Core (wmma m16n16k16)
+        //   S[16, 64] = Q[16, 128] · K^T[128, 64]
+        //   4 N-tiles (64/16), warps 0–3 each handle one N-tile
+        //   8 K-iterations (128/16) per warp
+        // ═══════════════════════════════════════════════════════════════
         {
-            int pos_q = position_offset + q_start + qi;
-            const half* q_vec = q_tile + qi * head_dim;
-
-            for (int t = warp_id; t < tile_kv_len; t += num_warps)
+            const int n_tiles_qk = PREFILL_TILE_KV / 16;  // 4
+            if (warp_id < n_tiles_qk)
             {
-                int tkv = t_start + t;
+                const int n_tile = warp_id;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+                wmma::fill_fragment(c_frag, 0.0f);
 
-                // Causal mask
-                if (tkv > pos_q)
+                for (int kk = 0; kk < head_dim; kk += 16)
                 {
-                    if (lane == 0) score_buf[qi * PREFILL_TILE_KV + t] = -FLT_MAX;
-                    continue;
+                    // A[16,16] = Q[0:16, kk:kk+16], row_major stride=head_dim
+                    wmma::load_matrix_sync(a_frag, q_tile + kk, head_dim);
+                    // B[16,16] = K^T[kk:kk+16, n*16:(n+1)*16]
+                    //   K is [64,128] row_major; col_major load transposes it
+                    wmma::load_matrix_sync(b_frag,
+                        k_tile + n_tile * 16 * head_dim + kk, head_dim);
+                    wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
                 }
 
-                // Sliding window
-                if (sliding_window > 0 && pos_q - tkv > sliding_window)
-                {
-                    if (lane == 0) score_buf[qi * PREFILL_TILE_KV + t] = -FLT_MAX;
-                    continue;
-                }
+                // Apply scale
+                for (int i = 0; i < c_frag.num_elements; i++)
+                    c_frag.x[i] *= scale;
 
-                // Cooperative dot product from shared memory
-                const half* k_vec = k_tile + t * head_dim;
-                float partial = 0.0f;
-                for (int d = lane; d < head_dim; d += warpSize)
-                    partial += __half2float(q_vec[d]) * __half2float(k_vec[d]);
-
-                for (int off = warpSize / 2; off > 0; off >>= 1)
-                    partial += __shfl_down_sync(0xFFFFFFFF, partial, off);
-
-                if (lane == 0)
-                    score_buf[qi * PREFILL_TILE_KV + t] = partial * scale;
+                // Store S[16,16] to score_f32 at column offset n_tile*16
+                wmma::store_matrix_sync(
+                    score_f32 + n_tile * 16, c_frag,
+                    PREFILL_TILE_KV, wmma::mem_row_major);
             }
         }
         __syncthreads();
 
-        // ── Per-query online softmax + V accumulation ──
+        // ═══════════════════════════════════════════════════════════════
+        // Phase 2: Causal mask + Online softmax (CUDA core)
+        // ═══════════════════════════════════════════════════════════════
+
+        // Apply causal mask, sliding window, and padding mask
         for (int qi = 0; qi < num_q; qi++)
         {
-            float* scores = score_buf + qi * PREFILL_TILE_KV;
+            int pos_q = position_offset + q_start + qi;
+            float* scores = score_f32 + qi * PREFILL_TILE_KV;
+            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
+            {
+                if (t >= tile_kv_len) { scores[t] = -FLT_MAX; continue; }
+                int tkv = t_start + t;
+                if (tkv > pos_q) scores[t] = -FLT_MAX;
+                else if (sliding_window > 0 && pos_q - tkv > sliding_window)
+                    scores[t] = -FLT_MAX;
+            }
+        }
+        // Mask padding Q rows so softmax state stays clean
+        for (int qi = num_q; qi < PREFILL_TILE_Q; qi++)
+            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
+                score_f32[qi * PREFILL_TILE_KV + t] = -FLT_MAX;
+        __syncthreads();
+
+        // Per-query online softmax
+        for (int qi = 0; qi < num_q; qi++)
+        {
+            float* scores = score_f32 + qi * PREFILL_TILE_KV;
 
             // Find tile max
             float tile_max = -FLT_MAX;
-            for (int t = tid; t < tile_kv_len; t += PREFILL_BLOCK)
+            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
                 tile_max = fmaxf(tile_max, scores[t]);
 
             for (int off = warpSize / 2; off > 0; off >>= 1)
@@ -413,7 +443,7 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
 
             // Compute exp weights
             float tile_sum = 0.0f;
-            for (int t = tid; t < tile_kv_len; t += PREFILL_BLOCK)
+            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
             {
                 float w = (scores[t] > -FLT_MAX + 1.0f)
                           ? expf(scores[t] - new_max) : 0.0f;
@@ -442,21 +472,54 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
                 running_sum_s[qi] = prev_sum + warp_scratch[0];
             }
             __syncthreads();
-
-            // Accumulate weighted V (from shared memory!)
-            for (int d = tid; d < head_dim; d += PREFILL_BLOCK)
-            {
-                float v_acc = 0.0f;
-                for (int t = 0; t < tile_kv_len; t++)
-                {
-                    float w = scores[t];
-                    if (w > 0.0f)
-                        v_acc += w * __half2float(v_tile[t * head_dim + d]);
-                }
-                out_row[d] += v_acc;
-            }
-            __syncthreads();
         }
+
+        // ═══════════════════════════════════════════════════════════════
+        // Phase 3: Convert attention weights FP32 → FP16
+        //   score_f16 aliases k_tile area (K no longer needed)
+        // ═══════════════════════════════════════════════════════════════
+        for (int i = tid; i < PREFILL_TILE_Q * PREFILL_TILE_KV; i += PREFILL_BLOCK)
+            score_f16[i] = __float2half(score_f32[i]);
+        __syncthreads();
+
+        // ═══════════════════════════════════════════════════════════════
+        // Phase 4: O += score · V via Tensor Core (wmma m16n16k16)
+        //   O[16, 128] += W[16, 64] · V[64, 128]
+        //   8 N-tiles (128/16), all 8 warps active
+        //   4 K-iterations (64/16) per warp
+        // ═══════════════════════════════════════════════════════════════
+        {
+            const int n_tile = warp_id;  // 0..7, each handles 16 output columns
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> w_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_frag;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag;
+            wmma::fill_fragment(o_frag, 0.0f);
+
+            for (int kk = 0; kk < PREFILL_TILE_KV; kk += 16)
+            {
+                // W[16,16] from score_f16[16, TILE_KV], row_major stride=TILE_KV
+                wmma::load_matrix_sync(w_frag, score_f16 + kk, PREFILL_TILE_KV);
+                // V[16,16] from v_tile[TILE_KV, head_dim], row_major stride=head_dim
+                wmma::load_matrix_sync(v_frag,
+                    v_tile + kk * head_dim + n_tile * 16, head_dim);
+                wmma::mma_sync(o_frag, w_frag, v_frag, o_frag);
+            }
+
+            // All warps done reading score_f16; safe to overwrite k_tile area
+            __syncthreads();
+
+            // Store delta_O to k_tile area (aliases score_f16)
+            // stride=head_dim places each warp's 16 columns at the right offset
+            wmma::store_matrix_sync(
+                delta_O + n_tile * 16, o_frag,
+                head_dim, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // Accumulate delta into running output
+        for (int i = tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
+            out_accum[i] += delta_O[i];
+        __syncthreads();
     }
 
     // ── Final normalize and write output ──
