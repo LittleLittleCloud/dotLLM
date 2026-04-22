@@ -559,8 +559,9 @@ public sealed unsafe class CudaKernels : IDisposable
 
             // q_tile[TILE_Q * headDim] (FP16) + k_tile[TILE_KV * headDim] (FP16) +
             // v_tile[TILE_KV * headDim] (FP16) + score_buf[TILE_Q * TILE_KV] (FP32) +
-            // out_accum[TILE_Q * headDim] (FP32) + running_max[TILE_Q] + running_sum[TILE_Q] (FP32)
-            // Total for head_dim=128: 49,280 bytes (~48.1 KB). 2 blocks/SM → 25% occupancy.
+            // out_accum[TILE_Q * headDim] (FP32) + running_max[TILE_Q] + running_sum[TILE_Q] +
+            // correction_s[TILE_Q] (FP32)
+            // Total for head_dim=128: 49,344 bytes (~48.2 KB). 2 blocks/SM → 25% occupancy.
             uint sharedBytes = (uint)(
                 PrefillTileQ * headDim * sizeof(ushort) +     // q_tile (FP16)
                 PrefillTileKv * headDim * sizeof(ushort) +    // k_tile (FP16)
@@ -568,7 +569,8 @@ public sealed unsafe class CudaKernels : IDisposable
                 PrefillTileQ * PrefillTileKv * sizeof(float) + // score_buf
                 PrefillTileQ * headDim * sizeof(float) +      // out_accum
                 PrefillTileQ * sizeof(float) +                 // running_max
-                PrefillTileQ * sizeof(float));                  // running_sum
+                PrefillTileQ * sizeof(float) +                 // running_sum
+                PrefillTileQ * sizeof(float));                  // correction_s
 
             // Opt-in to extended shared memory (>48KB default limit).
             CudaDriverApi.cuFuncSetAttribute(_flashAttentionPrefillFunc,

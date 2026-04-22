@@ -288,13 +288,13 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     const int lane = tid % warpSize;
     const int warp_id = tid / warpSize;
 
-    // ── Shared memory layout (same budget as CUDA-core version: ~49.4 KB) ──
+    // ── Shared memory layout (~49.3 KB) ──
     //   q_tile[16][head_dim]    FP16   4 KB
-    //   k_tile[64][head_dim]    FP16  16 KB  (aliased: score_f16, delta_O)
+    //   k_tile[64][head_dim]    FP16  16 KB  (aliased: score_f16)
     //   v_tile[64][head_dim]    FP16  16 KB
     //   score_f32[16][64]       FP32   4 KB
-    //   out_accum[16][head_dim] FP32   8 KB
-    //   running_max/sum                 ~128 B
+    //   out_accum[16][head_dim] FP32   8 KB   (only used for final output)
+    //   running_max/sum/corr           ~192 B
     extern __shared__ char smem_raw[];
     half*  q_tile    = (half*)smem_raw;
     half*  k_tile    = q_tile + PREFILL_TILE_Q * head_dim;
@@ -303,10 +303,10 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     float* out_accum = score_f32 + PREFILL_TILE_Q * PREFILL_TILE_KV;
     float* running_max_s = out_accum + PREFILL_TILE_Q * head_dim;
     float* running_sum_s = running_max_s + PREFILL_TILE_Q;
+    float* correction_s  = running_sum_s + PREFILL_TILE_Q;  // per-row correction for O rescale
 
-    // Aliased pointers (k_tile area reused at different phases)
-    half*  score_f16 = k_tile;           // after K consumed
-    float* delta_O   = (float*)k_tile;   // after score_f16 consumed
+    // Aliased pointer (k_tile area reused after K consumed)
+    half*  score_f16 = k_tile;
 
     // ── Load Q tile (FP16) ──
     for (int qi = 0; qi < num_q; qi++)
@@ -319,7 +319,7 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     for (int i = num_q * head_dim + tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
         q_tile[i] = __float2half(0.0f);
 
-    // Zero accumulators
+    // Zero accumulators (out_accum used only for final output now)
     for (int i = tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
         out_accum[i] = 0.0f;
 
@@ -327,8 +327,15 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     {
         running_max_s[tid] = -FLT_MAX;
         running_sum_s[tid] = 0.0f;
+        correction_s[tid] = 0.0f;
     }
     __syncthreads();
+
+    // ── Persistent O accumulator in wmma fragments (stays in registers across tiles) ──
+    // Each warp handles one N-tile of the output (16 columns).
+    // warp_id 0..7 → columns [0:16], [16:32], ..., [112:128]
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag;
+    wmma::fill_fragment(o_frag, 0.0f);
 
     // ── Process KV in tiles ──
     for (int t_start = 0; t_start < seq_kv; t_start += PREFILL_TILE_KV)
@@ -466,9 +473,10 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
                                    ? expf(prev_max - new_max) : 0.0f;
 
                 float prev_sum = running_sum_s[qi] * correction;
-                float* out_row = out_accum + qi * head_dim;
-                for (int d = lane; d < head_dim; d += warpSize)
-                    out_row[d] *= correction;
+
+                // Store correction factor for O fragment rescale (Phase 4 preamble)
+                if (lane == 0)
+                    correction_s[qi] = correction;
 
                 // ── Compute exp weights + warp-level sum ──
                 float tile_sum = 0.0f;
@@ -500,49 +508,62 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
         for (int i = tid; i < PREFILL_TILE_Q * PREFILL_TILE_KV; i += PREFILL_BLOCK)
             score_f16[i] = __float2half(score_f32[i]);
         cp_async_wait_all();   // V tile async copies complete (hidden behind Phase 1+2+3)
-        __syncthreads();       // score_f16 AND v_tile ready for Phase 4
+        __syncthreads();       // score_f16 AND v_tile AND correction_s ready
 
         // ═══════════════════════════════════════════════════════════════
         // Phase 4: O += score · V via Tensor Core (wmma m16n16k16)
         //   O[16, 128] += W[16, 64] · V[64, 128]
         //   8 N-tiles (128/16), all 8 warps active
         //   4 K-iterations (64/16) per warp
+        //   o_frag is PERSISTENT across KV tiles (stays in registers)
         // ═══════════════════════════════════════════════════════════════
         {
+            // Rescale persistent O fragment by per-row correction factors.
+            // wmma accumulator m16n16k16 float layout on sm_80:
+            //   Each thread holds 8 elements.
+            //   Elements [0,1]: row = lane / 4
+            //   Elements [2,3]: row = lane / 4
+            //   Elements [4,5]: row = lane / 4 + 8
+            //   Elements [6,7]: row = lane / 4 + 8
+            {
+                int row_lo = lane / 4;        // rows 0-7
+                int row_hi = row_lo + 8;      // rows 8-15
+                float c_lo = correction_s[row_lo];
+                float c_hi = correction_s[row_hi];
+                o_frag.x[0] *= c_lo;
+                o_frag.x[1] *= c_lo;
+                o_frag.x[2] *= c_lo;
+                o_frag.x[3] *= c_lo;
+                o_frag.x[4] *= c_hi;
+                o_frag.x[5] *= c_hi;
+                o_frag.x[6] *= c_hi;
+                o_frag.x[7] *= c_hi;
+            }
+
             const int n_tile = warp_id;  // 0..7, each handles 16 output columns
             wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> w_frag;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_frag;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag;
-            wmma::fill_fragment(o_frag, 0.0f);
 
             for (int kk = 0; kk < PREFILL_TILE_KV; kk += 16)
             {
-                // W[16,16] from score_f16[16, TILE_KV], row_major stride=TILE_KV
                 wmma::load_matrix_sync(w_frag, score_f16 + kk, PREFILL_TILE_KV);
-                // V[16,16] from v_tile[TILE_KV, head_dim], row_major stride=head_dim
                 wmma::load_matrix_sync(v_frag,
                     v_tile + kk * head_dim + n_tile * 16, head_dim);
                 wmma::mma_sync(o_frag, w_frag, v_frag, o_frag);
             }
-
-            // All warps done reading score_f16; safe to overwrite k_tile area
-            __syncthreads();
-
-            // Store delta_O to k_tile area (aliases score_f16)
-            // stride=head_dim places each warp's 16 columns at the right offset
-            wmma::store_matrix_sync(
-                delta_O + n_tile * 16, o_frag,
-                head_dim, wmma::mem_row_major);
         }
-        __syncthreads();
-
-        // Accumulate delta into running output
-        for (int i = tid; i < PREFILL_TILE_Q * head_dim; i += PREFILL_BLOCK)
-            out_accum[i] += delta_O[i];
-        __syncthreads();
+        __syncthreads();  // all warps done reading score_f16/v_tile
     }
 
-    // ── Final normalize and write output ──
+    // ── Final: store persistent o_frag to out_accum, normalize, write output ──
+    {
+        const int n_tile = warp_id;
+        wmma::store_matrix_sync(
+            out_accum + n_tile * 16, o_frag,
+            head_dim, wmma::mem_row_major);
+    }
+    __syncthreads();
+
     for (int qi = 0; qi < num_q; qi++)
     {
         float sum_inv = (running_sum_s[qi] > 1e-10f) ? (1.0f / running_sum_s[qi]) : 0.0f;
