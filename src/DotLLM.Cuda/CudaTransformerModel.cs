@@ -224,7 +224,7 @@ public sealed unsafe class CudaTransformerModel : IModel
 
                 // Dequant quantized region + copy window → scratch, then regular attention
                 var (kPtr, vPtr) = cudaQKvCache.PrepareAttentionScratch(layer, s, _kernels);
-                _kernels.LaunchAttention(_state.Q, kPtr, vPtr, _state.AttnOutput,
+                LaunchAttentionBest(_state.Q, kPtr, vPtr, _state.AttnOutput,
                     seqLen, seqKv, numHeads, numKvHeads, headDim,
                     positions[0], slidingWindow, s);
             }
@@ -233,14 +233,14 @@ public sealed unsafe class CudaTransformerModel : IModel
                 cudaKvCache.UpdateDevice(_state.K, _state.V, positions, seqLen, layer, s);
                 int seqKv = cudaKvCache.CurrentLength;
 
-                _kernels.LaunchAttention(_state.Q, cudaKvCache.GetKeysPtr(layer),
+                LaunchAttentionBest(_state.Q, cudaKvCache.GetKeysPtr(layer),
                     cudaKvCache.GetValuesPtr(layer), _state.AttnOutput,
                     seqLen, seqKv, numHeads, numKvHeads, headDim,
                     positions[0], slidingWindow, s);
             }
             else
             {
-                _kernels.LaunchAttention(_state.Q, _state.K, _state.V, _state.AttnOutput,
+                LaunchAttentionBest(_state.Q, _state.K, _state.V, _state.AttnOutput,
                     seqLen, seqLen, numHeads, numKvHeads, headDim,
                     0, slidingWindow, s);
             }
@@ -346,6 +346,23 @@ public sealed unsafe class CudaTransformerModel : IModel
             }
             CudaGemm.GemvF16(_cublas.Handle, w, input, output, outputDim, inputDim, s);
         }
+    }
+
+    /// <summary>
+    /// Dispatches attention to FlashAttention-2 when available, otherwise falls back to the tiled kernel.
+    /// </summary>
+    private void LaunchAttentionBest(nint q, nint k, nint v, nint output,
+                                      int seqQ, int seqKv, int numHeads, int numKvHeads,
+                                      int headDim, int positionOffset, int slidingWindow, nint stream)
+    {
+        // Flash attention prefill (seqQ > 1): TILE_Q=16, 25% occupancy, SMEM K/V reuse.
+        // Naive attention decode (seqQ == 1): 100% occupancy, better for autoregressive.
+        if (seqQ > 1 && _kernels.HasFlashAttention)
+            _kernels.LaunchFlashAttention(q, k, v, output, seqQ, seqKv, numHeads, numKvHeads,
+                headDim, positionOffset, slidingWindow, stream);
+        else
+            _kernels.LaunchAttention(q, k, v, output, seqQ, seqKv, numHeads, numKvHeads,
+                    headDim, positionOffset, slidingWindow, stream);
     }
 
     /// <summary>

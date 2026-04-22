@@ -85,6 +85,12 @@ internal static partial class CudaDriverApi
         uint sharedMemBytes, nint stream,
         nint kernelParams, nint extra);
 
+    [LibraryImport(LibName)]
+    internal static partial int cuFuncSetAttribute(nint function, int attribute, int value);
+
+    /// <summary>CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES</summary>
+    internal const int CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8;
+
     // ── Memory ──────────────────────────────────────────────────────
 
     [LibraryImport(LibName)]

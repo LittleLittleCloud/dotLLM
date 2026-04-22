@@ -85,6 +85,10 @@ public sealed unsafe class CudaKernels : IDisposable
     private readonly nint _quantKvQ8_0Func;
     private readonly nint _quantKvQ4_0Func;
 
+    private readonly CudaModule? _flashAttentionModule;
+    private readonly nint _flashAttentionDecodeFunc;
+    private readonly nint _flashAttentionPrefillFunc;
+
 
     /// <summary>
     /// Loads all PTX modules from the specified directory.
@@ -162,6 +166,15 @@ public sealed unsafe class CudaKernels : IDisposable
             _quantKvModule = CudaModule.LoadFromFile(quantKvPath);
             _quantKvQ8_0Func = _quantKvModule.GetFunction("quant_f16_to_q8_0");
             _quantKvQ4_0Func = _quantKvModule.GetFunction("quant_f16_to_q4_0");
+        }
+
+        // FlashAttention-2 (optional — PTX may not be compiled yet)
+        string flashAttnPath = Path.Combine(ptxDir, "flash_attention.ptx");
+        if (File.Exists(flashAttnPath))
+        {
+            _flashAttentionModule = CudaModule.LoadFromFile(flashAttnPath);
+            _flashAttentionDecodeFunc = _flashAttentionModule.GetFunction("flash_attention_decode_f16");
+            _flashAttentionPrefillFunc = _flashAttentionModule.GetFunction("flash_attention_prefill_f16");
         }
     }
 
@@ -495,6 +508,81 @@ public sealed unsafe class CudaKernels : IDisposable
                 sharedBytes, stream, (nint)args, 0).ThrowOnError();
     }
 
+    /// <summary>Whether FlashAttention-2 kernels are available (PTX was compiled and loaded).</summary>
+    public bool HasFlashAttention => _flashAttentionModule is not null;
+
+    /// <summary>
+    /// FlashAttention-2 with K/V tiles in shared memory, cooperative warp-level dot products,
+    /// and Q tiling for prefill. Automatically dispatches decode vs prefill kernel.
+    /// Same API as <see cref="LaunchAttention"/> — drop-in replacement.
+    /// </summary>
+    public void LaunchFlashAttention(nint q, nint k, nint v, nint output,
+                                      int seqQ, int seqKv,
+                                      int numHeads, int numKvHeads, int headDim,
+                                      int positionOffset, int slidingWindow, nint stream)
+    {
+        nint qArg = q, kArg = k, vArg = v, outArg = output;
+        int sqArg = seqQ, skvArg = seqKv;
+        int nhArg = numHeads, nkvArg = numKvHeads, hdArg = headDim;
+        int poArg = positionOffset, swArg = slidingWindow;
+
+        void** args = stackalloc void*[] {&qArg, &kArg, &vArg, &outArg,
+                        &sqArg, &skvArg, &nhArg, &nkvArg, &hdArg,
+                        &poArg, &swArg};
+
+        if (seqQ == 1)
+        {
+            // Decode: one block per head, K tile in shared memory
+            const int DecodeTileKv = 128;
+            const int DecodeBlock = 128;
+            // q_shared[headDim] (FP32) + k_tile[TILE_KV * headDim] (FP16) + score_tile[TILE_KV] (FP32)
+            // + out_accum[headDim] (FP32) + warp_scratch[32] (FP32)
+            uint sharedBytes = (uint)(
+                headDim * sizeof(float) +             // q_shared
+                DecodeTileKv * headDim * sizeof(ushort) + // k_tile (FP16)
+                DecodeTileKv * sizeof(float) +        // score_tile
+                headDim * sizeof(float) +             // out_accum
+                32 * sizeof(float));                   // warp_scratch
+
+            CudaDriverApi.cuLaunchKernel(_flashAttentionDecodeFunc,
+                    (uint)numHeads, 1, 1, DecodeBlock, 1, 1,
+                    sharedBytes, stream, (nint)args, 0).ThrowOnError();
+        }
+        else
+        {
+            // Prefill: 2D grid (Q-tiles, heads), K+V tiles in shared memory
+            const int PrefillTileQ = 16;
+            const int PrefillTileKv = 64;
+            const int PrefillBlock = 256;
+
+            uint qTiles = (uint)((seqQ + PrefillTileQ - 1) / PrefillTileQ);
+
+            // q_tile[TILE_Q * headDim] (FP16) + k_tile[TILE_KV * headDim] (FP16) +
+            // v_tile[TILE_KV * headDim] (FP16) + score_buf[TILE_Q * TILE_KV] (FP32) +
+            // out_accum[TILE_Q * headDim] (FP32) + running_max[TILE_Q] + running_sum[TILE_Q] (FP32)
+            // + warp_scratch[32] (FP32)
+            // Total for head_dim=128: 49,408 bytes (~48.3 KB). 2 blocks/SM = 96.5 KB → 25% occupancy.
+            uint sharedBytes = (uint)(
+                PrefillTileQ * headDim * sizeof(ushort) +     // q_tile (FP16, was FP32)
+                PrefillTileKv * headDim * sizeof(ushort) +    // k_tile (FP16)
+                PrefillTileKv * headDim * sizeof(ushort) +    // v_tile (FP16)
+                PrefillTileQ * PrefillTileKv * sizeof(float) + // score_buf
+                PrefillTileQ * headDim * sizeof(float) +      // out_accum
+                PrefillTileQ * sizeof(float) +                 // running_max
+                PrefillTileQ * sizeof(float) +                 // running_sum
+                32 * sizeof(float));                            // warp_scratch
+
+            // Opt-in to extended shared memory (>48KB default limit).
+            CudaDriverApi.cuFuncSetAttribute(_flashAttentionPrefillFunc,
+                CudaDriverApi.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                (int)sharedBytes).ThrowOnError();
+
+            CudaDriverApi.cuLaunchKernel(_flashAttentionPrefillFunc,
+                    qTiles, (uint)numHeads, 1, PrefillBlock, 1, 1,
+                    sharedBytes, stream, (nint)args, 0).ThrowOnError();
+        }
+    }
+
     /// <summary>Bias add: output[t, :] += bias[:]. half2 vectorized (2 elements/thread).</summary>
     public void LaunchBiasAdd(nint output, nint bias, int dim, int seqLen, nint stream)
     {
@@ -753,5 +841,6 @@ public sealed unsafe class CudaKernels : IDisposable
         _rmsnormF32Module.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantKvModule?.Dispose();
+        _flashAttentionModule?.Dispose();
     }
 }
