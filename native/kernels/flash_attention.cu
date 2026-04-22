@@ -20,6 +20,28 @@
 #include <mma.h>
 using namespace nvcuda;
 
+// ─── cp.async helpers (sm_80+): GMEM → SMEM bypassing L1 ──────────────────
+__device__ __forceinline__ void cp_async_cg_16(void* smem, const void* gmem)
+{
+    uint32_t s;
+    asm volatile(
+        "{  .reg .u64 u64addr;\n"
+        "   cvta.to.shared.u64 u64addr, %1;\n"
+        "   cvt.u32.u64 %0, u64addr; }\n"
+        : "=r"(s) : "l"(smem));
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(s), "l"(gmem) : "memory");
+}
+__device__ __forceinline__ void cp_async_commit()
+{
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void cp_async_wait_all()
+{
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
 // ─── Decode kernel: seqQ == 1 ──────────────────────────────────────────────
 // One block per query head. K/V tiles loaded into shared memory.
 // Cooperative warp-level dot product for Q·K scores.
@@ -314,30 +336,44 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
         const int t_end = min(t_start + PREFILL_TILE_KV, seq_kv);
         const int tile_kv_len = t_end - t_start;
 
-        // Load K tile
+        // ── Load K tile via cp.async (16B = 8 halfs per copy, bypasses L1) ──
         const half* k_base = k + (size_t)t_start * kv_stride + hkv * head_dim;
-        for (int i = tid; i < tile_kv_len * head_dim; i += PREFILL_BLOCK)
         {
-            int t = i / head_dim;
-            int d = i % head_dim;
-            k_tile[t * head_dim + d] = k_base[(size_t)t * kv_stride + d];
+            const int copies_per_pos = head_dim / 8;  // 16 for head_dim=128
+            const int total_copies = tile_kv_len * copies_per_pos;
+            for (int i = tid; i < total_copies; i += PREFILL_BLOCK)
+            {
+                int t  = i / copies_per_pos;
+                int d  = (i % copies_per_pos) * 8;
+                cp_async_cg_16(&k_tile[t * head_dim + d],
+                               &k_base[(size_t)t * kv_stride + d]);
+            }
         }
-        // Zero-pad K (wmma reads full 64 rows)
+        cp_async_commit();
+        // Zero-pad K for partial tiles (regular stores, non-overlapping)
         for (int i = tile_kv_len * head_dim + tid; i < PREFILL_TILE_KV * head_dim; i += PREFILL_BLOCK)
             k_tile[i] = __float2half(0.0f);
+        cp_async_wait_all();
+        __syncthreads();  // K tile ready
 
-        // Load V tile
+        // ── Start V tile load via cp.async (overlapped with Phase 1+2+3) ──
         const half* v_base = v + (size_t)t_start * kv_stride + hkv * head_dim;
-        for (int i = tid; i < tile_kv_len * head_dim; i += PREFILL_BLOCK)
         {
-            int t = i / head_dim;
-            int d = i % head_dim;
-            v_tile[t * head_dim + d] = v_base[(size_t)t * kv_stride + d];
+            const int copies_per_pos = head_dim / 8;
+            const int total_copies = tile_kv_len * copies_per_pos;
+            for (int i = tid; i < total_copies; i += PREFILL_BLOCK)
+            {
+                int t  = i / copies_per_pos;
+                int d  = (i % copies_per_pos) * 8;
+                cp_async_cg_16(&v_tile[t * head_dim + d],
+                               &v_base[(size_t)t * kv_stride + d]);
+            }
         }
-        // Zero-pad V
+        cp_async_commit();
+        // Zero-pad V (regular stores to padding rows, safe alongside async)
         for (int i = tile_kv_len * head_dim + tid; i < PREFILL_TILE_KV * head_dim; i += PREFILL_BLOCK)
             v_tile[i] = __float2half(0.0f);
-        __syncthreads();
+        // V loads overlap with Phase 1+2+3 — wait deferred to before Phase 4
 
         // ═══════════════════════════════════════════════════════════════
         // Phase 1: S = Q · K^T via Tensor Core (wmma m16n16k16)
@@ -463,7 +499,8 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
         // ═══════════════════════════════════════════════════════════════
         for (int i = tid; i < PREFILL_TILE_Q * PREFILL_TILE_KV; i += PREFILL_BLOCK)
             score_f16[i] = __float2half(score_f32[i]);
-        __syncthreads();
+        cp_async_wait_all();   // V tile async copies complete (hidden behind Phase 1+2+3)
+        __syncthreads();       // score_f16 AND v_tile ready for Phase 4
 
         // ═══════════════════════════════════════════════════════════════
         // Phase 4: O += score · V via Tensor Core (wmma m16n16k16)
