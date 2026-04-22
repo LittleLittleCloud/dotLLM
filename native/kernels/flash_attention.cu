@@ -265,7 +265,6 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     const int tid = threadIdx.x;
     const int lane = tid % warpSize;
     const int warp_id = tid / warpSize;
-    const int num_warps = PREFILL_BLOCK / warpSize;  // 8
 
     // ── Shared memory layout (same budget as CUDA-core version: ~49.4 KB) ──
     //   q_tile[16][head_dim]    FP16   4 KB
@@ -273,7 +272,7 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     //   v_tile[64][head_dim]    FP16  16 KB
     //   score_f32[16][64]       FP32   4 KB
     //   out_accum[16][head_dim] FP32   8 KB
-    //   running_max/sum + scratch      ~256 B
+    //   running_max/sum                 ~128 B
     extern __shared__ char smem_raw[];
     half*  q_tile    = (half*)smem_raw;
     half*  k_tile    = q_tile + PREFILL_TILE_Q * head_dim;
@@ -282,7 +281,6 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
     float* out_accum = score_f32 + PREFILL_TILE_Q * PREFILL_TILE_KV;
     float* running_max_s = out_accum + PREFILL_TILE_Q * head_dim;
     float* running_sum_s = running_max_s + PREFILL_TILE_Q;
-    float* warp_scratch  = running_sum_s + PREFILL_TILE_Q;
 
     // Aliased pointers (k_tile area reused at different phases)
     half*  score_f16 = k_tile;           // after K consumed
@@ -381,98 +379,83 @@ extern "C" __global__ void __launch_bounds__(PREFILL_BLOCK) flash_attention_pref
         __syncthreads();
 
         // ═══════════════════════════════════════════════════════════════
-        // Phase 2: Causal mask + Online softmax (CUDA core)
+        // Phase 2: Causal mask + Online softmax (warp-parallel)
+        //   8 warps × 2 queries each = 16 queries in parallel.
+        //   Warp-level reductions via __shfl — eliminates ~100
+        //   __syncthreads per KV tile from the serial-qi version.
         // ═══════════════════════════════════════════════════════════════
-
-        // Apply causal mask, sliding window, and padding mask
-        for (int qi = 0; qi < num_q; qi++)
         {
-            int pos_q = position_offset + q_start + qi;
-            float* scores = score_f32 + qi * PREFILL_TILE_KV;
-            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
+            for (int qw = 0; qw < 2; qw++)
             {
-                if (t >= tile_kv_len) { scores[t] = -FLT_MAX; continue; }
-                int tkv = t_start + t;
-                if (tkv > pos_q) scores[t] = -FLT_MAX;
-                else if (sliding_window > 0 && pos_q - tkv > sliding_window)
-                    scores[t] = -FLT_MAX;
-            }
-        }
-        // Mask padding Q rows so softmax state stays clean
-        for (int qi = num_q; qi < PREFILL_TILE_Q; qi++)
-            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
-                score_f32[qi * PREFILL_TILE_KV + t] = -FLT_MAX;
-        __syncthreads();
+                int qi = warp_id * 2 + qw;
+                float* scores = score_f32 + qi * PREFILL_TILE_KV;
 
-        // Per-query online softmax
-        for (int qi = 0; qi < num_q; qi++)
-        {
-            float* scores = score_f32 + qi * PREFILL_TILE_KV;
+                if (qi >= num_q)
+                {
+                    // Padding row: zero weights so wmma Phase 4 produces zero delta
+                    for (int t = lane; t < PREFILL_TILE_KV; t += warpSize)
+                        scores[t] = -FLT_MAX;
+                    continue;
+                }
 
-            // Find tile max
-            float tile_max = -FLT_MAX;
-            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
-                tile_max = fmaxf(tile_max, scores[t]);
+                int pos_q = position_offset + q_start + qi;
 
-            for (int off = warpSize / 2; off > 0; off >>= 1)
-                tile_max = fmaxf(tile_max, __shfl_down_sync(0xFFFFFFFF, tile_max, off));
-            if (lane == 0) warp_scratch[warp_id] = tile_max;
-            __syncthreads();
+                // Apply causal mask + sliding window + tile padding
+                for (int t = lane; t < PREFILL_TILE_KV; t += warpSize)
+                {
+                    if (t >= tile_kv_len)
+                        scores[t] = -FLT_MAX;
+                    else
+                    {
+                        int tkv = t_start + t;
+                        if (tkv > pos_q)
+                            scores[t] = -FLT_MAX;
+                        else if (sliding_window > 0 && pos_q - tkv > sliding_window)
+                            scores[t] = -FLT_MAX;
+                    }
+                }
 
-            if (warp_id == 0)
-            {
-                tile_max = (lane < num_warps) ? warp_scratch[lane] : -FLT_MAX;
+                // ── Warp-level max reduction (32 lanes, 64 elements → 2 per lane) ──
+                float tile_max = -FLT_MAX;
+                for (int t = lane; t < PREFILL_TILE_KV; t += warpSize)
+                    tile_max = fmaxf(tile_max, scores[t]);
                 for (int off = warpSize / 2; off > 0; off >>= 1)
                     tile_max = fmaxf(tile_max, __shfl_down_sync(0xFFFFFFFF, tile_max, off));
-                if (lane == 0) warp_scratch[0] = tile_max;
-            }
-            __syncthreads();
-            tile_max = warp_scratch[0];
+                tile_max = __shfl_sync(0xFFFFFFFF, tile_max, 0);  // broadcast to all lanes
 
-            // Rescale running accumulators
-            float prev_max = running_max_s[qi];
-            float new_max = fmaxf(prev_max, tile_max);
-            float correction = (prev_max > -FLT_MAX + 1.0f)
-                               ? expf(prev_max - new_max) : 0.0f;
+                // Rescale running accumulators
+                float prev_max = running_max_s[qi];
+                float new_max = fmaxf(prev_max, tile_max);
+                float correction = (prev_max > -FLT_MAX + 1.0f)
+                                   ? expf(prev_max - new_max) : 0.0f;
 
-            float prev_sum = running_sum_s[qi];
-            prev_sum *= correction;
-            float* out_row = out_accum + qi * head_dim;
-            for (int d = tid; d < head_dim; d += PREFILL_BLOCK)
-                out_row[d] *= correction;
+                float prev_sum = running_sum_s[qi] * correction;
+                float* out_row = out_accum + qi * head_dim;
+                for (int d = lane; d < head_dim; d += warpSize)
+                    out_row[d] *= correction;
 
-            // Compute exp weights
-            float tile_sum = 0.0f;
-            for (int t = tid; t < PREFILL_TILE_KV; t += PREFILL_BLOCK)
-            {
-                float w = (scores[t] > -FLT_MAX + 1.0f)
-                          ? expf(scores[t] - new_max) : 0.0f;
-                scores[t] = w;
-                tile_sum += w;
-            }
-
-            for (int off = warpSize / 2; off > 0; off >>= 1)
-                tile_sum += __shfl_down_sync(0xFFFFFFFF, tile_sum, off);
-            if (lane == 0) warp_scratch[warp_id] = tile_sum;
-            __syncthreads();
-
-            if (warp_id == 0)
-            {
-                tile_sum = (lane < num_warps) ? warp_scratch[lane] : 0.0f;
+                // ── Compute exp weights + warp-level sum ──
+                float tile_sum = 0.0f;
+                for (int t = lane; t < PREFILL_TILE_KV; t += warpSize)
+                {
+                    float w = (scores[t] > -FLT_MAX + 1.0f)
+                              ? expf(scores[t] - new_max) : 0.0f;
+                    scores[t] = w;
+                    tile_sum += w;
+                }
                 for (int off = warpSize / 2; off > 0; off >>= 1)
                     tile_sum += __shfl_down_sync(0xFFFFFFFF, tile_sum, off);
-                if (lane == 0) warp_scratch[0] = tile_sum;
-            }
-            __syncthreads();
+                // lane 0 has the final sum
 
-            // Update running state
-            if (tid == 0)
-            {
-                running_max_s[qi] = new_max;
-                running_sum_s[qi] = prev_sum + warp_scratch[0];
+                // Update running state
+                if (lane == 0)
+                {
+                    running_max_s[qi] = new_max;
+                    running_sum_s[qi] = prev_sum + tile_sum;
+                }
             }
-            __syncthreads();
         }
+        __syncthreads();  // all warps done → safe for Phase 3
 
         // ═══════════════════════════════════════════════════════════════
         // Phase 3: Convert attention weights FP32 → FP16
