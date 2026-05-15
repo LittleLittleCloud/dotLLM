@@ -320,13 +320,13 @@ public sealed unsafe class HybridTransformerModel : IModel
             {
                 gpuKvCache.UpdateDevice(_gpuState.K, _gpuState.V, positions, seqLen, layer, s);
                 int seqKv = gpuKvCache.CurrentLength;
-                _kernels.LaunchAttention(_gpuState.Q, gpuKvCache.GetKeysPtr(layer),
+                LaunchAttentionBest(_gpuState.Q, gpuKvCache.GetKeysPtr(layer),
                     gpuKvCache.GetValuesPtr(layer), _gpuState.AttnOutput,
                     seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0], slidingWindow, s);
             }
             else
             {
-                _kernels.LaunchAttention(_gpuState.Q, _gpuState.K, _gpuState.V, _gpuState.AttnOutput,
+                LaunchAttentionBest(_gpuState.Q, _gpuState.K, _gpuState.V, _gpuState.AttnOutput,
                     seqLen, seqLen, numHeads, numKvHeads, headDim, 0, slidingWindow, s);
             }
 
@@ -685,6 +685,22 @@ public sealed unsafe class HybridTransformerModel : IModel
             }
             CudaGemm.GemvF16(_cublas.Handle, w, input, output, outputDim, inputDim, s);
         }
+    }
+
+    /// <summary>
+    /// Dispatches attention to FlashAttention-2 when available, otherwise falls back to the tiled kernel.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void LaunchAttentionBest(nint q, nint k, nint v, nint output,
+                                      int seqQ, int seqKv, int numHeads, int numKvHeads,
+                                      int headDim, int positionOffset, int slidingWindow, nint stream)
+    {
+        if (_kernels.HasFlashAttention)
+            _kernels.LaunchFlashAttention(q, k, v, output, seqQ, seqKv, numHeads, numKvHeads,
+                headDim, positionOffset, slidingWindow, stream);
+        else
+            _kernels.LaunchAttention(q, k, v, output, seqQ, seqKv, numHeads, numKvHeads,
+                headDim, positionOffset, slidingWindow, stream);
     }
 
     // ═══════════════════════════════════════════════════
